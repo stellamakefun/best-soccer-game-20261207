@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>灯塔杯 · Lighthouse Cup — 五人制足球</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0a1420; }
+  #game { position: fixed; inset: 0; margin: auto; display: block; touch-action: none; }
+  /* Read aloud, never shown: the status line screen readers announce. */
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="灯塔杯：五人制足球游戏，灯塔港对阵星帆联。WASD 移动，空格传球，K 射门。"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>
