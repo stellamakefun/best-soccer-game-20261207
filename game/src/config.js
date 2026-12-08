@@ -34,6 +34,41 @@ export const PLAYER = {
   tackleRadius: 30,
   tackleCooldown: 0.9,
   stealChance: 0.55,
+  // Slide tackle: a lunging steal. Fast and long, but a miss leaves the
+  // tackler on the ground for a beat, and it has its own cooldown.
+  slideSpeed: 540,
+  slideTime: 0.28,
+  slideCooldown: 1.4,
+  slideRadius: 40,
+  slideStealChance: 0.75,
+  stumbleTime: 0.7,
+};
+
+// Charged shots: hold K, release to shoot. A full charge is faster and rises
+// higher, but the spread grows, so a wild blast can miss the target.
+export const SHOT = {
+  chargeMax: 1.0, // seconds to a full charge
+  minPower: 0.55, // a tap is a placed shot, not a pea-roller
+  maxPower: 1.25,
+  baseSpread: 0.05, // radians, at minimum power
+  fullSpread: 0.22, // radians, at full power
+};
+
+// Through balls: a pass into space ahead of a runner, not at their feet.
+export const THROUGH = {
+  lead: 0.9, // seconds of the runner's motion to aim ahead of
+  speedBonus: 120,
+};
+
+// Halftime: one break at 45', two fresh legs per team. A sub restores a tired
+// outfielder to full stamina and takes their formation slot.
+export const SUBS = {
+  halftimeMinute: 45,
+  perTeam: 2,
+  bench: [
+    { role: 'MF', number: 7 },
+    { role: 'FW', number: 11 },
+  ],
 };
 
 // Stamina: sprinting drains, walking and standing refill. An empty tank walks.

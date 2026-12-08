@@ -36,6 +36,8 @@ export function stageShot(name, world) {
     simulate(world, 40, (w) => w.time > 8 && w.ball.owner && w.ball.owner.team === 'home'
       && Math.hypot(goalX - w.ball.x, goalY - w.ball.y) < 320);
     world.screen = 'play';
+    // Show the charged-shot meter: the carrier is winding up a shot.
+    if (world.ball.owner) world.ball.owner.charge = 0.7;
     return { screen: 'play' };
   }
 

@@ -1,11 +1,13 @@
 // Keyboard and mouse input. The game is played with WASD or arrows to move,
-// Shift to sprint, Space (or J) to pass, K (or Enter) to shoot, Tab to switch
-// the player you control, and the mouse: click a teammate to pass to them,
-// click toward the goal to shoot. R restarts after full time, M mutes.
+// Shift to sprint, Space to pass, J for a through ball into space, K (hold to
+// charge, release to shoot), L to slide tackle, Tab to switch the player you
+// control, and the mouse: click a teammate to pass to them, click toward the
+// goal to shoot. R restarts after full time, M mutes.
 export class Input {
   constructor(canvas) {
     this.keys = new Set();
     this.pressedKeys = new Set(); // edge-triggered: cleared each frame by consume()
+    this.releasedKeys = new Set(); // edge-triggered on keyup: cleared by consume()
     this.mouse = { x: 0, y: 0, clicked: false, clickX: 0, clickY: 0 };
     this.canvas = canvas;
 
@@ -18,6 +20,7 @@ export class Input {
     });
     window.addEventListener('keyup', (event) => {
       this.keys.delete(event.code);
+      this.releasedKeys.add(event.code);
     });
     window.addEventListener('blur', () => {
       this.keys.clear();
@@ -44,6 +47,11 @@ export class Input {
     return this.pressedKeys.has(code);
   }
 
+  /** True only on the frame the key came up. */
+  released(code) {
+    return this.releasedKeys.has(code);
+  }
+
   /** Movement vector from WASD or the arrow keys, normalised. */
   moveVector() {
     let x = 0;
@@ -65,7 +73,27 @@ export class Input {
   }
 
   get passPressed() {
-    return this.pressed('Space') || this.pressed('KeyJ');
+    return this.pressed('Space');
+  }
+
+  /** J: a through ball into space ahead of a runner. */
+  get throughPressed() {
+    return this.pressed('KeyJ');
+  }
+
+  /** L: slide tackle while defending. */
+  get slidePressed() {
+    return this.pressed('KeyL');
+  }
+
+  /** K / Enter held: the shot is charging. */
+  get shootHeld() {
+    return this.down('KeyK') || this.down('Enter');
+  }
+
+  /** K / Enter released: let the charged shot fly. */
+  get shootReleased() {
+    return this.released('KeyK') || this.released('Enter');
   }
 
   get shootPressed() {
@@ -98,6 +126,7 @@ export class Input {
   /** Clear edge-triggered keys at the end of a frame. */
   consume() {
     this.pressedKeys.clear();
+    this.releasedKeys.clear();
     this.mouse.clicked = false;
   }
 }

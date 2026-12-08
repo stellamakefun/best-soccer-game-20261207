@@ -1,13 +1,13 @@
 // The match itself: world state, the state machine (title, play, goal, end),
 // passing, shooting, tackling, goalkeeping saves, the clock, and the frame
 // loop. The simulation steps at a fixed rate; rendering reads the world.
-import { BALL, FIELD, GOAL, MATCH_MINUTES, MINUTES_PER_SECOND, PLAYER, STEP } from './config.js';
+import { BALL, FIELD, GOAL, MATCH_MINUTES, MINUTES_PER_SECOND, PLAYER, SHOT, STEP, SUBS, THROUGH } from './config.js';
 import { Input } from './input.js';
 import { canTrap, dribble, kick, makeBall, resetBall, stepBall } from './ball.js';
-import { attackGoal, choosePassTarget, goalkeeperTarget, leadPosition, shootAngle, shouldPass, shouldShoot, tryTackle, updateOpponents, updateTeammates } from './ai.js';
+import { attackGoal, choosePassTarget, chooseThroughTarget, goalkeeperTarget, leadPosition, shootAngle, shouldPass, shouldShoot, tryTackle, updateOpponents, updateTeammates } from './ai.js';
 import { SoundFX } from './audio.js';
 import { drawWorld } from './render.js';
-import { goalkeeper, integratePlayer, makeTeam, mulberry32, outfield, resetPositions, steerToward, updateStamina } from './teams.js';
+import { goalkeeper, integratePlayer, makeTeam, mulberry32, outfield, resetPositions, startSlide, stepSlide, steerToward, substituteTired, updateStamina } from './teams.js';
 import { stageShot } from './shots.js';
 
 export function createWorld(seed = (Math.random() * 1e9) | 0) {
@@ -23,9 +23,20 @@ export function createWorld(seed = (Math.random() * 1e9) | 0) {
     animTime: 0,
     goalTimer: 0,
     lastGoalTeam: null,
+    lastShooter: null,
+    lastGoalScorer: null,
     crowdExcitement: 0,
     confetti: [],
-    stats: { shotsHome: 0, shotsAway: 0, passesHome: 0, passesAway: 0 },
+    stats: {
+      shotsHome: 0, shotsAway: 0, passesHome: 0, passesAway: 0,
+      onTargetHome: 0, onTargetAway: 0, savesHome: 0, savesAway: 0,
+    },
+    possession: { home: 0, away: 0 },
+    commentary: [], // { min, text } — the last few lines of the live feed
+    halfDone: false,
+    halfTimer: 0,
+    halfSubs: { home: [], away: [] },
+    motm: null,
     passTarget: null,
     passTimer: 0,
     gkTimer: 0,
@@ -42,12 +53,38 @@ export function createWorld(seed = (Math.random() * 1e9) | 0) {
 export function resetMatch(world, kickoffTeamId = 'home') {
   world.score = { home: 0, away: 0 };
   world.minutes = 0;
-  world.stats = { shotsHome: 0, shotsAway: 0, passesHome: 0, passesAway: 0 };
+  world.stats = {
+    shotsHome: 0, shotsAway: 0, passesHome: 0, passesAway: 0,
+    onTargetHome: 0, onTargetAway: 0, savesHome: 0, savesAway: 0,
+  };
+  world.possession = { home: 0, away: 0 };
+  world.commentary = [];
+  world.halfDone = false;
+  world.halfTimer = 0;
+  world.halfSubs = { home: [], away: [] };
+  world.motm = null;
+  world.lastShooter = null;
+  world.lastGoalScorer = null;
+  for (const team of world.teams) team.subsUsed = 0;
   world.crowdExcitement = 0;
   world.confetti = [];
   world.passTarget = null;
   world.lastGoalTeam = null;
   kickoff(world, kickoffTeamId);
+}
+
+/** One line on the live commentary feed, kept to the last three. */
+export function comment(world, text) {
+  const min = Math.min(90, Math.max(1, Math.floor(world.minutes) + 1));
+  world.commentary.push({ min, text });
+  if (world.commentary.length > 3) world.commentary.shift();
+}
+
+/** Halftime: subs on, then the second half kicks off to the other side. */
+export function resumeSecondHalf(world) {
+  world.screen = 'play';
+  kickoff(world, 'away');
+  comment(world, '下半场开始，星帆联开球');
 }
 
 /** Line up for a kickoff and give the ball to the kicking team's forward. */
@@ -120,21 +157,64 @@ export function doPass(world, carrier, aim) {
   return true;
 }
 
-/** Shoot at the goal the carrier's team attacks. */
-export function doShoot(world, carrier) {
+/** A through ball into space ahead of the furthest-forward runner. */
+export function doThroughBall(world, carrier) {
   const team = world.teams.find((t) => t.def.id === carrier.team);
+  const other = world.teams.find((t) => t !== team);
+  const target = chooseThroughTarget(team, carrier, other.players, world.random);
+  if (!target) return doPass(world, carrier, null);
+  const lead = leadPosition(target, THROUGH.lead);
+  const angle = Math.atan2(lead.y - carrier.y, lead.x - carrier.x);
+  const dist = Math.hypot(lead.x - carrier.x, lead.y - carrier.y);
+  const speed = Math.min(BALL.maxSpeed, BALL.passSpeed + dist * 0.35 + THROUGH.speedBonus);
+  kick(world.ball, angle, speed, 0, carrier.team);
+  world.ball.gracePlayer = carrier;
+  world.ball.graceTimer = 0.5; // a through ball travels further before it can be cut
+  carrier.passCooldown = 0.8;
+  world.passTarget = target;
+  world.passTimer = 1.8;
+  if (carrier.team === 'home') world.stats.passesHome += 1;
+  else world.stats.passesAway += 1;
+  world.sounds.kick(0.7);
+  return true;
+}
+
+/**
+ * Shoot at the goal the carrier's team attacks. `power` 0.55..1.25 comes from
+ * the shot charge: a full charge is faster and climbs higher, but the spread
+ * grows, so a wild blast can miss. Counts shots on target by whether the
+ * ball's line crosses the goal line inside the mouth.
+ */
+export function doShoot(world, carrier, power = 1) {
+  const team = world.teams.find((t) => t.def.id === carrier.team);
+  const spread = SHOT.baseSpread + (SHOT.fullSpread - SHOT.baseSpread) * ((power - SHOT.minPower) / (SHOT.maxPower - SHOT.minPower));
   const { angle } = shootAngle(team, carrier, world.random);
-  const dist = Math.hypot(attackGoal(team).x - carrier.x, attackGoal(team).y - carrier.y);
-  const speed = Math.min(BALL.maxSpeed, BALL.shootSpeed - dist * 0.25);
-  kick(world.ball, angle, speed, BALL.shootLift, carrier.team);
+  const shotAngle = angle + (world.random() - 0.5) * 2 * spread;
+  const goal = attackGoal(team);
+  const dist = Math.hypot(goal.x - carrier.x, goal.y - carrier.y);
+  const speed = Math.min(BALL.maxSpeed, (BALL.shootSpeed - dist * 0.25) * power);
+  // On target: where the shot's line meets the goal line.
+  const dx = goal.x - carrier.x;
+  const lineY = dx !== 0 ? carrier.y + Math.tan(shotAngle) * dx : carrier.y;
+  const mouthHalf = GOAL.width / 2;
+  const onTarget = Math.abs(lineY - (FIELD.y + FIELD.height / 2)) < mouthHalf;
+  kick(world.ball, shotAngle, speed, BALL.shootLift * power, carrier.team);
   world.ball.gracePlayer = carrier;
   world.ball.graceTimer = 0.35;
-  if (carrier.team === 'home') world.stats.shotsHome += 1;
-  else world.stats.shotsAway += 1;
+  carrier.shots = (carrier.shots || 0) + 1;
+  world.lastShooter = carrier;
+  if (carrier.team === 'home') {
+    world.stats.shotsHome += 1;
+    if (onTarget) world.stats.onTargetHome += 1;
+  } else {
+    world.stats.shotsAway += 1;
+    if (onTarget) world.stats.onTargetAway += 1;
+  }
+  if (dist < 260 && carrier.team === 'home') comment(world, `${carrier.number}号起脚打门！`);
   world.sounds.kick(1);
 }
 
-/** A goalkeeper close to a fast incoming shot smothers it. */
+/** A goalkeeper close to a fast incoming shot smothers it — or parries it wide. */
 function goalkeeperSaves(world, dt) {
   for (const team of world.teams) {
     const keeper = goalkeeper(team);
@@ -152,10 +232,22 @@ function goalkeeperSaves(world, dt) {
     const dist = Math.hypot(world.ball.x - keeper.x, world.ball.y - keeper.y);
     if (dist < 28) {
       keeper.saveTimer = 0.6;
-      const away = Math.atan2(world.ball.y - (FIELD.y + FIELD.height / 2), world.ball.x - goal);
-      kick(world.ball, away + (world.random() - 0.5) * 0.7, 420, 60, team.def.id);
-      world.sounds.kick(0.9);
-      world.crowdExcitement = Math.max(world.crowdExcitement, 0.55);
+      if (team.def.id === 'home') world.stats.savesHome += 1;
+      else world.stats.savesAway += 1;
+      if (world.random() < 0.45) {
+        // Parry: the ball spins away wide instead of dying at the keeper.
+        const away = Math.atan2(world.ball.y - (FIELD.y + FIELD.height / 2), world.ball.x - goal);
+        const side = world.ball.y < FIELD.y + FIELD.height / 2 ? -1 : 1;
+        kick(world.ball, away + side * 0.9 + (world.random() - 0.5) * 0.4, 380, 40, team.def.id);
+        world.sounds.kick(0.9);
+        world.crowdExcitement = Math.max(world.crowdExcitement, 0.7);
+        comment(world, '门将飞身把球扑出！');
+      } else {
+        const away = Math.atan2(world.ball.y - (FIELD.y + FIELD.height / 2), world.ball.x - goal);
+        kick(world.ball, away + (world.random() - 0.5) * 0.7, 420, 60, team.def.id);
+        world.sounds.kick(0.9);
+        world.crowdExcitement = Math.max(world.crowdExcitement, 0.55);
+      }
     }
   }
 }
@@ -180,6 +272,13 @@ function onGoal(world, which) {
   world.screen = 'goal';
   world.goalTimer = 3.2;
   world.crowdExcitement = 1;
+  const scorer = world.lastShooter && world.lastShooter.team === scoringTeam ? world.lastShooter : null;
+  if (scorer) {
+    scorer.goals = (scorer.goals || 0) + 1;
+    world.lastGoalScorer = scorer;
+    const name = scoringTeam === 'home' ? '灯塔港' : '星帆联';
+    comment(world, `⚽ ${name} ${scorer.number}号破门！${world.score.home}-${world.score.away}`);
+  }
   const goal = scoringTeam === 'home'
     ? { x: FIELD.x + FIELD.width, y: FIELD.y + FIELD.height / 2 }
     : { x: FIELD.x, y: FIELD.y + FIELD.height / 2 };
@@ -198,6 +297,28 @@ function stepConfetti(world, dt) {
   world.confetti = world.confetti.filter((piece) => piece.life > 0 && piece.y < 760);
 }
 
+/** Man of the match: most goals, then most shots, then most passes. */
+function pickMotm(world) {
+  let best = null;
+  let bestKey = null;
+  for (const team of world.teams) {
+    for (const player of team.players) {
+      const key = [(player.goals || 0), (player.shots || 0)];
+      if (!bestKey || key[0] > bestKey[0] || (key[0] === bestKey[0] && key[1] > bestKey[1])) {
+        bestKey = key;
+        best = player;
+      }
+    }
+  }
+  if (!best || (best.goals || 0) === 0 && (best.shots || 0) === 0) return null;
+  return {
+    team: best.team,
+    number: best.number,
+    goals: best.goals || 0,
+    shots: best.shots || 0,
+  };
+}
+
 /** One fixed simulation step. `input` is an Input, or an autopilot object. */
 export function stepWorld(world, input, dt) {
   world.time += dt;
@@ -212,9 +333,18 @@ export function stepWorld(world, input, dt) {
   for (const team of world.teams) {
     for (const player of team.players) {
       if (player.passCooldown > 0) player.passCooldown -= dt;
+      stepSlide(player, dt);
     }
   }
 
+  const isAutopilot = input && typeof input.x === 'number';
+
+  if (world.screen === 'half') {
+    // A screenshot/autopilot run resumes on its own; a human presses Enter.
+    world.halfTimer -= dt;
+    if (world.halfTimer <= 0 && isAutopilot) resumeSecondHalf(world);
+    return;
+  }
   if (world.screen === 'goal') {
     world.goalTimer -= dt;
     if (world.goalTimer <= 0) {
@@ -227,38 +357,70 @@ export function stepWorld(world, input, dt) {
 
   // The clock runs only while the ball is in play.
   world.minutes += dt * MINUTES_PER_SECOND;
+  if (!world.halfDone && world.minutes >= SUBS.halftimeMinute) {
+    world.minutes = SUBS.halftimeMinute;
+    world.halfDone = true;
+    world.screen = 'half';
+    world.halfTimer = 2.5;
+    world.halfSubs = {
+      home: substituteTired(world.teams[0]),
+      away: substituteTired(world.teams[1]),
+    };
+    world.sounds.whistle(true);
+    comment(world, '中场哨响，双方换人调整');
+    return;
+  }
   if (world.minutes >= MATCH_MINUTES) {
     world.minutes = MATCH_MINUTES;
     world.screen = 'end';
+    world.motm = pickMotm(world);
     world.sounds.whistle(true);
+    comment(world, '全场比赛结束');
     return;
   }
 
+  // Possession: who holds the ball holds the game.
+  if (world.ball.owner) world.possession[world.ball.owner.team] += dt;
+
   const controlled = world.controlled;
-  const isAutopilot = input && typeof input.x === 'number';
 
   // --- The player you control ---
   if (controlled) {
     let move;
     let sprint = false;
     let pass = false;
-    let shoot = false;
+    let through = false;
+    let slide = false;
+    let shootHold = false;
+    let shootRelease = false;
     if (isAutopilot) {
       move = { x: input.x, y: input.y };
       sprint = input.sprint;
       pass = input.pass;
-      shoot = input.shoot;
+      through = input.through;
+      slide = input.slide;
+      shootHold = input.shootHold;
+      shootRelease = input.shootRelease;
     } else {
       move = input.moveVector();
       sprint = input.sprinting;
       pass = input.passPressed;
-      shoot = input.shootPressed;
+      through = input.throughPressed;
+      slide = input.slidePressed;
+      shootHold = input.shootHeld;
+      shootRelease = input.shootReleased;
       if (input.switchPressed) switchControl(world);
       if (input.mutePressed) world.sounds.toggleMute();
       const click = input.takeClick();
       if (click) handleClick(world, controlled, click);
     }
     const hasBall = world.ball.owner === controlled;
+    const sliding = controlled.slideTimer > 0;
+    const stumbled = controlled.stumbleTimer > 0;
+    // A slide tackle while defending: lunge, and risk the ground on a miss.
+    if (!hasBall && slide && !sliding && !stumbled) {
+      if (startSlide(controlled)) world.sounds.kick(0.4);
+    }
     const speed = hasBall
       ? PLAYER.dribbleSpeed
       : sprint
@@ -268,7 +430,12 @@ export function stepWorld(world, input, dt) {
     // `speed` above, so it is not applied again).
     updateStamina(controlled, sprint && !hasBall, dt);
     const finalSpeed = speed;
-    if (move.x !== 0 || move.y !== 0) {
+    if (sliding) {
+      // The lunge carries the player; there is no steering mid-slide.
+    } else if (stumbled) {
+      controlled.vx *= Math.max(0, 1 - 8 * dt);
+      controlled.vy *= Math.max(0, 1 - 8 * dt);
+    } else if (move.x !== 0 || move.y !== 0) {
       controlled.vx += (move.x * finalSpeed - controlled.vx) * Math.min(1, 12 * dt);
       controlled.vy += (move.y * finalSpeed - controlled.vy) * Math.min(1, 12 * dt);
       controlled.facing = Math.atan2(move.y, move.x);
@@ -278,8 +445,26 @@ export function stepWorld(world, input, dt) {
     }
     integratePlayer(controlled, dt);
     if (hasBall) {
+      // Charging a shot: hold to power up, release to fire; a full charge
+      // fires itself. A quick tap is a placed shot at minimum power.
+      if (shootHold) {
+        controlled.charge = Math.min(1, (controlled.charge || 0) + dt / SHOT.chargeMax);
+        if (controlled.charge >= 1) {
+          controlled.charge = 0;
+          doShoot(world, controlled, SHOT.maxPower);
+        }
+      } else if (shootRelease) {
+        const c = controlled.charge || 0;
+        const power = c > 0.05
+          ? SHOT.minPower + (SHOT.maxPower - SHOT.minPower) * c
+          : SHOT.minPower;
+        controlled.charge = 0;
+        doShoot(world, controlled, power);
+      } else {
+        controlled.charge = 0;
+      }
       if (pass) doPass(world, controlled, null);
-      else if (shoot) doShoot(world, controlled);
+      else if (through) doThroughBall(world, controlled);
     }
   }
 
@@ -291,6 +476,15 @@ export function stepWorld(world, input, dt) {
     if (carrier && carrier.team === 'away') {
       if (awayEvent === 'pass') doPass(world, carrier, null);
       if (awayEvent === 'shoot') doShoot(world, carrier);
+      if (awayEvent === 'cross') {
+        // Cut it back across the face of goal for a runner.
+        const goal = attackGoal(world.teams[1]);
+        const dir = world.teams[1].def.attackRight ? -1 : 1;
+        doPass(world, carrier, {
+          x: goal.x + dir * 60,
+          y: goal.y + (carrier.y < goal.y ? 110 : -110),
+        });
+      }
     }
   }
 
@@ -316,6 +510,25 @@ export function stepWorld(world, input, dt) {
       dribble(world.ball, thief);
       world.sounds.kick(0.6);
       void old;
+    }
+    // Slide tackles: a lunging defender in range wins it cleanly.
+    if (world.ball.owner) {
+      let stolen = false;
+      for (const team of world.teams) {
+        if (stolen) break;
+        for (const player of team.players) {
+          if (player.team === world.ball.owner.team || player.slideTimer <= 0) continue;
+          const dist = Math.hypot(player.x - world.ball.owner.x, player.y - world.ball.owner.y);
+          if (dist < PLAYER.slideRadius && world.random() < PLAYER.slideStealChance) {
+            player.wonSlide = true;
+            world.ball.owner = null;
+            dribble(world.ball, player);
+            world.sounds.kick(0.6);
+            stolen = true;
+            break;
+          }
+        }
+      }
     }
   } else {
     const goal = stepBall(world.ball, dt);
@@ -415,6 +628,10 @@ export function start() {
         world.sounds.click();
         resetMatch(world, 'home');
         world.screen = 'play';
+        world.sounds.whistle(false);
+      } else if (world.screen === 'half' && input.startPressed) {
+        world.sounds.ensure();
+        resumeSecondHalf(world);
         world.sounds.whistle(false);
       } else if (world.screen === 'end' && input.restartPressed) {
         resetMatch(world, 'home');

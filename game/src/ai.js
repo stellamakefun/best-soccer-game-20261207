@@ -3,7 +3,7 @@
 // file. The aim is a simple truth of football: shaping a move — a teammate
 // running into space, a pass that finds them — beats chasing the ball.
 import { BALL, FIELD, FORMATION, GOAL, PLAYER } from './config.js';
-import { anchorFor, goalkeeper, integratePlayer, outfield, steerToward } from './teams.js';
+import { anchorFor, goalkeeper, integratePlayer, outfield, startSlide, steerToward } from './teams.js';
 
 /** The goal a team attacks: its centre, in pitch coordinates. */
 export function attackGoal(team) {
@@ -62,6 +62,38 @@ export function leadPosition(player, seconds) {
   return { x: player.x + player.vx * seconds, y: player.y + player.vy * seconds };
 }
 
+/**
+ * Pick the runner for a through ball: the furthest-forward teammate with
+ * open grass ahead of them, so the pass lands in space they can run onto
+ * rather than at their feet. Returns null when nobody is making that run.
+ */
+export function chooseThroughTarget(team, carrier, opponents, random) {
+  const mates = team.players.filter((player) => player !== carrier && player.role !== 'GK');
+  let best = null;
+  let bestScore = -Infinity;
+  for (const mate of mates) {
+    const dx = mate.x - carrier.x;
+    const dy = mate.y - carrier.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 60 || dist > 560) continue;
+    // Ahead of the ball, and in space: the nearest opponent should be
+    // further from the runner than the runner is from the carrier.
+    const forward = team.def.attackRight ? dx : -dx;
+    if (forward < 30) continue;
+    let nearestOpp = Infinity;
+    for (const opp of opponents) {
+      nearestOpp = Math.min(nearestOpp, Math.hypot(opp.x - mate.x, opp.y - mate.y));
+    }
+    if (nearestOpp < 55) continue;
+    const score = forward * 1.6 - dist * 0.3 + nearestOpp * 0.4 + (random ? random() * 20 : 0);
+    if (score > bestScore) {
+      bestScore = score;
+      best = mate;
+    }
+  }
+  return best;
+}
+
 /** Angle from a shooter to the far post of the goal they attack, with spread. */
 export function shootAngle(team, from, random) {
   const goal = attackGoal(team);
@@ -82,7 +114,7 @@ export function shouldShoot(team, carrier, random) {
   // shot up for a moment instead of blasting the instant they are in range,
   // which gives the keeper and the pressers a chance to react.
   const threshold = carrier.role === 'FW' ? 0.45 : carrier.role === 'MF' ? 0.3 : 0.18;
-  return random() < (threshold + (300 - dist) / 900) * 0.08;
+  return random() < (threshold + (300 - dist) / 900) * 0.1;
 }
 
 /** A carrier passes when a defender is closing in and a mate is open. */
@@ -196,8 +228,19 @@ export function updateOpponents(world, dt) {
         event = 'pass';
         return;
       }
+      // Near the byline and wide: cut it back across the face of goal
+      // instead of running it into the corner.
+      const goalLineX = away.def.attackRight ? FIELD.x + FIELD.width : FIELD.x;
+      const nearByline = away.def.attackRight
+        ? player.x > goalLineX - 190
+        : player.x < goalLineX + 190;
+      const wide = Math.abs(player.y - (FIELD.y + FIELD.height / 2)) > 130;
+      if (nearByline && wide && world.random() < 0.06) {
+        event = 'cross';
+        return;
+      }
       const target = { x: goal.x, y: player.y + (goal.y - player.y) * 0.3 };
-      steerToward(player, target, PLAYER.dribbleSpeed * 0.9, dt);
+      steerToward(player, target, PLAYER.dribbleSpeed * 0.95, dt);
       integratePlayer(player, dt);
       void dist;
       return;
@@ -221,6 +264,11 @@ export function updateOpponents(world, dt) {
       .sort((a, b) => Math.hypot(ball.x - a.x, ball.y - a.y) - Math.hypot(ball.x - b.x, ball.y - b.y))
       .slice(0, 2);
     if (carrier && pressers.includes(player)) {
+      // Close enough and fresh: lunge in with a slide tackle.
+      if (dist < 48 && player.slideCooldown <= 0 && world.random() < 0.03) {
+        player.facing = Math.atan2(ball.y - player.y, ball.x - player.x);
+        startSlide(player);
+      }
       steerToward(player, { x: ball.x, y: ball.y }, PLAYER.sprintSpeed * 0.92, dt);
     } else if (!carrier && dist < 120) {
       steerToward(player, { x: ball.x, y: ball.y }, PLAYER.walkSpeed, dt);
@@ -258,22 +306,34 @@ export function tryTackle(world, carrier, dt) {
 /**
  * An input-like object for the world step, driving the controlled home player
  * the way a decent player would: chase a loose ball, dribble upfield, pass
- * when pressed, shoot in range.
+ * when pressed, thread a through ball when a runner breaks free, charge a
+ * shot in range, and slide in when defending.
  */
 export function autopilotInput(world) {
   const ball = world.ball;
   const controlled = world.controlled;
   const away = world.teams[1];
-  const input = { x: 0, y: 0, sprint: false, pass: false, shoot: false };
+  const input = { x: 0, y: 0, sprint: false, pass: false, shootHold: false, shootRelease: false, through: false, slide: false };
   if (!controlled) return input;
 
   if (ball.owner === controlled) {
-    if (shouldShoot(world.teams[0], controlled, world.random)) {
-      input.shoot = true;
+    // Charge the shot, then let it fly once it is mostly wound up.
+    if (shouldShoot(world.teams[0], controlled, world.random) || (controlled.charge || 0) > 0) {
+      if ((controlled.charge || 0) < 0.65) {
+        input.shootHold = true;
+        return input;
+      }
+      input.shootRelease = true;
       return input;
     }
     if (shouldPass(world.teams[0], controlled, away.players, world.random)) {
       input.pass = true;
+      return input;
+    }
+    // A through ball when a runner has broken free.
+    const target = chooseThroughTarget(world.teams[0], controlled, away.players, world.random);
+    if (target && world.random() < 0.5) {
+      input.through = true;
       return input;
     }
     const goal = attackGoal(world.teams[0]);
@@ -286,12 +346,17 @@ export function autopilotInput(world) {
     return input;
   }
 
-  // Chase the ball when it is loose or the away side has it.
+  // Chase the ball when it is loose or the away side has it; slide in when
+  // right on the carrier.
   const dx = ball.x - controlled.x;
   const dy = ball.y - controlled.y;
   const dist = Math.hypot(dx, dy) || 1;
   input.x = dx / dist;
   input.y = dy / dist;
   input.sprint = dist > 200;
+  if (ball.owner && ball.owner.team === 'away' && dist < 48
+    && controlled.slideCooldown <= 0 && world.random() < 0.3) {
+    input.slide = true;
+  }
   return input;
 }

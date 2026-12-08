@@ -1,7 +1,7 @@
 // Teams and players: who is on the pitch, where they stand, and what they can do.
 // A player is a small record the simulation moves and the renderer draws; all
 // behaviour (running, tackling, shooting) lives in ai.js and main.js.
-import { FIELD, FORMATION, PLAYER, PLAYER_RADIUS, STAMINA, TEAMS } from './config.js';
+import { FIELD, FORMATION, PLAYER, PLAYER_RADIUS, STAMINA, SUBS, TEAMS } from './config.js';
 
 /** A seeded generator so screenshot scenes replay exactly. */
 export function mulberry32(seed) {
@@ -33,13 +33,43 @@ export function makePlayer(team, formation, index) {
     hasBall: false,
     runTarget: null, // {x, y} an off-ball run is aiming at, or null
     speedBoost: 1,
+    slideTimer: 0, // seconds left of a slide-tackle lunge
+    slideCooldown: 0,
+    stumbleTimer: 0, // seconds left flat on the ground after a missed slide
+    charge: 0, // shot-charge 0..1 while the carrier holds the shoot key
+    goals: 0, // goals scored (for the man-of-the-match line)
+    shots: 0, // shots taken
   };
 }
 
 export function makeTeam(teamIndex) {
   const def = TEAMS[teamIndex];
   const players = FORMATION.map((slot, index) => makePlayer(def, slot, index));
-  return { def, players };
+  return { def, players, subsUsed: 0 };
+}
+
+/** Halftime subs: the two most tired outfielders make way for fresh legs. */
+export function substituteTired(team) {
+  if (team.subsUsed >= SUBS.perTeam) return [];
+  const tired = outfield(team)
+    .slice()
+    .sort((a, b) => a.stamina - b.stamina)
+    .slice(0, SUBS.perTeam - team.subsUsed);
+  const changed = [];
+  for (const player of tired) {
+    const bench = SUBS.bench[team.subsUsed];
+    player.number = bench.number;
+    player.role = bench.role;
+    player.stamina = STAMINA.max;
+    player.slideTimer = 0;
+    player.slideCooldown = 0;
+    player.stumbleTimer = 0;
+    player.goals = 0;
+    player.shots = 0;
+    team.subsUsed += 1;
+    changed.push(player.number);
+  }
+  return changed;
 }
 
 /** Anchor of a formation slot in pitch coordinates for a team. */
@@ -124,4 +154,35 @@ export function updateStamina(player, sprinting, dt) {
     player.stamina = Math.min(STAMINA.max, player.stamina + STAMINA.regen * dt);
   }
   return player.sprinting ? PLAYER.sprintSpeed / PLAYER.walkSpeed : 1;
+}
+
+/** Start a slide tackle: a lunging burst along the player's facing. */
+export function startSlide(player) {
+  if (player.slideCooldown > 0 || player.stumbleTimer > 0 || player.slideTimer > 0) return false;
+  player.slideTimer = PLAYER.slideTime;
+  player.slideCooldown = PLAYER.slideCooldown;
+  player.vx = Math.cos(player.facing) * PLAYER.slideSpeed;
+  player.vy = Math.sin(player.facing) * PLAYER.slideSpeed;
+  return true;
+}
+
+/** Step slide/stumble timers. Returns true while the player is sliding. */
+export function stepSlide(player, dt) {
+  if (player.slideCooldown > 0) player.slideCooldown -= dt;
+  if (player.stumbleTimer > 0) {
+    player.stumbleTimer -= dt;
+    player.vx *= Math.max(0, 1 - 8 * dt);
+    player.vy *= Math.max(0, 1 - 8 * dt);
+    return false;
+  }
+  if (player.slideTimer > 0) {
+    player.slideTimer -= dt;
+    if (player.slideTimer <= 0) {
+      // A slide that won nothing leaves the tackler on the ground.
+      if (!player.wonSlide) player.stumbleTimer = PLAYER.stumbleTime;
+      player.wonSlide = false;
+    }
+    return true;
+  }
+  return false;
 }

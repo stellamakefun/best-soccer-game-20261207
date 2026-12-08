@@ -69,11 +69,31 @@ export function drawWorld(ctx, world, view) {
   drawBall(ctx, world.ball);
   drawConfetti(ctx, world);
   drawScoreboard(ctx, world);
+  drawCommentary(ctx, world);
   drawStamina(ctx, world);
   drawHint(ctx, world);
   if (view.screen === 'title') drawTitle(ctx, world);
+  if (view.screen === 'half') drawHalftime(ctx, world);
   if (view.screen === 'goal') drawGoalBanner(ctx, world, time);
   if (view.screen === 'end') drawFullTime(ctx, world);
+}
+
+/** The live commentary feed: the last three moments, under the scoreboard. */
+function drawCommentary(ctx, world) {
+  if (!world.commentary || world.commentary.length === 0) return;
+  const lines = world.commentary.slice(-3);
+  const y0 = 88;
+  lines.forEach((line, i) => {
+    const alpha = 0.45 + 0.55 * ((i + 1) / lines.length);
+    ctx.globalAlpha = alpha;
+    ctx.font = 'bold 13px sans-serif';
+    const width = ctx.measureText(`${line.min}' ${line.text}`).width;
+    ctx.fillStyle = 'rgba(6, 12, 22, 0.72)';
+    roundRect(ctx, 24, y0 + i * 22 - 10, width + 18, 19, 9);
+    ctx.fill();
+    text(ctx, `${line.min}' ${line.text}`, 33, y0 + i * 22, 'bold 13px sans-serif', '#ffe9a8', 'left');
+    ctx.globalAlpha = 1;
+  });
 }
 
 /** Dark stadium bowl and the crowd around the pitch. */
@@ -114,11 +134,27 @@ function drawStands(ctx, world, time) {
 }
 
 /** Mowing stripes, touchlines, boxes, spots and the centre circle. */
+let pitchTexture = null;
 function drawPitch(ctx) {
   const stripeCount = 12;
   for (let i = 0; i < stripeCount; i += 1) {
     ctx.fillStyle = i % 2 === 0 ? '#2f9e4f' : '#2a8f47';
     ctx.fillRect(FIELD.x + (i * FIELD.width) / stripeCount, FIELD.y, FIELD.width / stripeCount, FIELD.height);
+  }
+  // A pre-rendered speckle of grass so the pitch is not flat plastic.
+  if (typeof document !== 'undefined') {
+    if (!pitchTexture) {
+      pitchTexture = document.createElement('canvas');
+      pitchTexture.width = FIELD.width;
+      pitchTexture.height = FIELD.height;
+      const pctx = pitchTexture.getContext('2d');
+      const random = mulberry32(20261208);
+      for (let i = 0; i < 900; i += 1) {
+        pctx.fillStyle = random() < 0.5 ? 'rgba(255,255,255,0.03)' : 'rgba(0,0,0,0.05)';
+        pctx.fillRect(random() * FIELD.width, random() * FIELD.height, 2 + random() * 3, 1 + random() * 2);
+      }
+    }
+    ctx.drawImage(pitchTexture, FIELD.x, FIELD.y);
   }
   ctx.strokeStyle = 'rgba(255,255,255,0.92)';
   ctx.lineWidth = 2.5;
@@ -131,6 +167,29 @@ function drawPitch(ctx) {
   ctx.stroke();
   ctx.beginPath();
   ctx.arc(FIELD.x + FIELD.width / 2, FIELD.y + FIELD.height / 2, 62, 0, Math.PI * 2);
+  ctx.stroke();
+  // A small lighthouse emblem at the centre spot.
+  const cx = FIELD.x + FIELD.width / 2;
+  const cy = FIELD.y + FIELD.height / 2;
+  ctx.fillStyle = 'rgba(255,255,255,0.35)';
+  ctx.fillRect(cx - 5, cy - 16, 10, 26);
+  ctx.beginPath();
+  ctx.moveTo(cx - 7, cy - 16);
+  ctx.lineTo(cx, cy - 26);
+  ctx.lineTo(cx + 7, cy - 16);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255,210,62,0.8)';
+  ctx.beginPath();
+  ctx.arc(cx, cy - 21, 3.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,210,62,0.5)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - 21);
+  ctx.lineTo(cx + 26, cy - 30);
+  ctx.moveTo(cx, cy - 21);
+  ctx.lineTo(cx - 26, cy - 30);
   ctx.stroke();
   ctx.fillStyle = '#ffffff';
   ctx.beginPath();
@@ -213,11 +272,16 @@ function drawPlayers(ctx, world, time) {
   for (const player of players) {
     const team = world.teams.find((t) => t.def.id === player.team).def;
     const isControlled = player === world.controlled;
+    // A running bob: the disc breathes with the player's speed.
+    const speed = Math.hypot(player.vx, player.vy);
+    const bob = speed > 60 ? Math.sin(time * 14 + player.x * 0.05) * 1.2 : 0;
+    const sliding = player.slideTimer > 0;
+    const stumbled = player.stumbleTimer > 0;
 
     // Shadow.
     ctx.fillStyle = 'rgba(0,0,0,0.28)';
     ctx.beginPath();
-    ctx.ellipse(player.x + 2, player.y + PLAYER_RADIUS - 2, PLAYER_RADIUS, 6, 0, 0, Math.PI * 2);
+    ctx.ellipse(player.x + 2, player.y + PLAYER_RADIUS - 2, sliding ? PLAYER_RADIUS + 8 : PLAYER_RADIUS, 6, 0, 0, Math.PI * 2);
     ctx.fill();
 
     // Control ring, pulsing gently.
@@ -230,10 +294,35 @@ function drawPlayers(ctx, world, time) {
       ctx.stroke();
     }
 
+    if (sliding) {
+      // A slide is a stretched lunge along the facing, with motion lines.
+      ctx.save();
+      ctx.translate(player.x, player.y + bob);
+      ctx.rotate(player.facing);
+      ctx.fillStyle = team.primary;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, PLAYER_RADIUS + 9, PLAYER_RADIUS - 4, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = team.trim;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.restore();
+      ctx.strokeStyle = 'rgba(255,255,255,0.5)';
+      ctx.lineWidth = 2;
+      for (let i = 0; i < 3; i += 1) {
+        ctx.beginPath();
+        ctx.moveTo(player.x - Math.cos(player.facing) * (PLAYER_RADIUS + 16 + i * 8), player.y - Math.sin(player.facing) * (PLAYER_RADIUS + 16 + i * 8) + (i - 1) * 7);
+        ctx.lineTo(player.x - Math.cos(player.facing) * (PLAYER_RADIUS + 4 + i * 8), player.y - Math.sin(player.facing) * (PLAYER_RADIUS + 4 + i * 8) + (i - 1) * 7);
+        ctx.stroke();
+      }
+      text(ctx, String(player.number), player.x, player.y + bob + 0.5, 'bold 13px sans-serif', '#ffffff');
+      continue;
+    }
+
     // Kit disc with a darker trim ring.
     ctx.fillStyle = team.primary;
     ctx.beginPath();
-    ctx.arc(player.x, player.y, PLAYER_RADIUS, 0, Math.PI * 2);
+    ctx.arc(player.x, player.y + bob, PLAYER_RADIUS, 0, Math.PI * 2);
     ctx.fill();
     ctx.strokeStyle = team.trim;
     ctx.lineWidth = 2;
@@ -242,24 +331,43 @@ function drawPlayers(ctx, world, time) {
     // A white band across the shirt so the two kits read apart at a glance.
     ctx.save();
     ctx.beginPath();
-    ctx.arc(player.x, player.y, PLAYER_RADIUS - 1, 0, Math.PI * 2);
+    ctx.arc(player.x, player.y + bob, PLAYER_RADIUS - 1, 0, Math.PI * 2);
     ctx.clip();
     ctx.fillStyle = team.secondary;
-    ctx.fillRect(player.x - PLAYER_RADIUS, player.y - 4, PLAYER_RADIUS * 2, 8);
+    ctx.fillRect(player.x - PLAYER_RADIUS, player.y + bob - 4, PLAYER_RADIUS * 2, 8);
     ctx.restore();
 
     // Facing tick.
     ctx.strokeStyle = team.trim;
     ctx.lineWidth = 3;
     ctx.beginPath();
-    ctx.moveTo(player.x + Math.cos(player.facing) * (PLAYER_RADIUS - 3), player.y + Math.sin(player.facing) * (PLAYER_RADIUS - 3));
-    ctx.lineTo(player.x + Math.cos(player.facing) * (PLAYER_RADIUS + 4), player.y + Math.sin(player.facing) * (PLAYER_RADIUS + 4));
+    ctx.moveTo(player.x + Math.cos(player.facing) * (PLAYER_RADIUS - 3), player.y + bob + Math.sin(player.facing) * (PLAYER_RADIUS - 3));
+    ctx.lineTo(player.x + Math.cos(player.facing) * (PLAYER_RADIUS + 4), player.y + bob + Math.sin(player.facing) * (PLAYER_RADIUS + 4));
     ctx.stroke();
 
     // Shirt number.
-    text(ctx, String(player.number), player.x, player.y + 0.5, 'bold 13px sans-serif', '#ffffff');
+    text(ctx, String(player.number), player.x, player.y + bob + 0.5, 'bold 13px sans-serif', '#ffffff');
     if (player.role === 'GK') {
       text(ctx, 'GK', player.x, player.y - PLAYER_RADIUS - 10, 'bold 10px sans-serif', '#ffd23e');
+    }
+    if (stumbled) {
+      // Dizzy stars over a tackler who missed.
+      text(ctx, '✦ ✦', player.x, player.y - PLAYER_RADIUS - 12, 'bold 12px sans-serif', '#ffd23e');
+    }
+
+    // Shot-charge bar over the carrier while a shot winds up.
+    if (isControlled && player.hasBall && (player.charge || 0) > 0) {
+      const bw = 52;
+      const bx = player.x - bw / 2;
+      const by = player.y - PLAYER_RADIUS - 24;
+      ctx.fillStyle = 'rgba(6, 12, 22, 0.8)';
+      roundRect(ctx, bx - 3, by - 3, bw + 6, 12, 6);
+      ctx.fill();
+      const ratio = player.charge;
+      ctx.fillStyle = ratio < 0.5 ? '#37d67a' : ratio < 0.85 ? '#ffd23e' : '#ff5c5c';
+      roundRect(ctx, bx, by, Math.max(4, bw * ratio), 6, 3);
+      ctx.fill();
+      text(ctx, '力量', bx + bw / 2, by - 10, 'bold 10px sans-serif', '#ffffff');
     }
   }
 }
@@ -374,7 +482,7 @@ function drawStamina(ctx, world) {
 
 function drawHint(ctx, world) {
   const hint = world.screen === 'play'
-    ? 'WASD/方向键 移动 · Space 传球 · K 射门 · Tab 换人 · 点击队友传球，点击球门方向射门'
+    ? 'WASD/方向键 移动 · Space 传球 · J 直塞 · K 按住蓄力射门 · L 滑铲 · Tab 换人 · 点击队友传球，点击球门方向射门'
     : '';
   if (!hint) return;
   ctx.font = '12px sans-serif';
@@ -404,18 +512,20 @@ function drawTitle(ctx, world) {
   const lines = [
     'WASD / 方向键 — 带球跑动',
     'Space — 传球给跑位最好的队友（也可点击队友传球）',
-    'K 或 Enter — 射门（也可点击球门方向）',
+    'J — 直塞球，送到前插队友身前空当',
+    'K 或 Enter — 按住蓄力，松手射门（力量越大越快、弧线越高，也越容易打偏）',
+    'L — 滑铲抢断（铲空会倒地，留给对手空当）',
     'Shift — 冲刺（消耗体力） · Tab — 换人 · M — 静音',
-    '组织进攻比追着球跑更划算：队友会前插跑位接应',
+    '中场休息会换上两名生力军，体力见底的球员下场',
   ];
   lines.forEach((line, i) => {
-    text(ctx, line, CANVAS_WIDTH / 2, 368 + i * 32, '18px sans-serif', '#dbe7f3');
+    text(ctx, line, CANVAS_WIDTH / 2, 352 + i * 29, '17px sans-serif', '#dbe7f3');
   });
   const blink = 0.6 + 0.4 * Math.sin(world.animTime * 4);
   ctx.globalAlpha = blink;
-  text(ctx, '按 Enter 或点击开始比赛', CANVAS_WIDTH / 2, 566, 'bold 26px sans-serif', '#ffd23e');
+  text(ctx, '按 Enter 或点击开始比赛', CANVAS_WIDTH / 2, 574, 'bold 26px sans-serif', '#ffd23e');
   ctx.globalAlpha = 1;
-  text(ctx, '90 分钟 · 先到终场哨为准', CANVAS_WIDTH / 2, 612, '15px sans-serif', '#9fb8d4');
+  text(ctx, '90 分钟 · 中场休息换人 · 先到终场哨为准', CANVAS_WIDTH / 2, 616, '15px sans-serif', '#9fb8d4');
 }
 
 /** The goal banner: scorer, new score, and the crowd going wild behind it. */
@@ -437,23 +547,47 @@ function drawGoalBanner(ctx, world, time) {
   void time;
 }
 
+/** Halftime: the score, the subs that just came on, and the way back in. */
+function drawHalftime(ctx, world) {
+  ctx.fillStyle = 'rgba(6, 12, 22, 0.72)';
+  ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+  text(ctx, '中 场 休 息', CANVAS_WIDTH / 2, 168, 'bold 72px "Noto Serif CJK SC", serif', '#ffffff');
+  text(ctx, 'HALF TIME', CANVAS_WIDTH / 2, 222, 'bold 20px sans-serif', '#9fb8d4');
+  const [home, away] = TEAMS;
+  text(ctx, `${home.name}  ${world.score.home}  -  ${world.score.away}  ${away.name}`, CANVAS_WIDTH / 2, 300, 'bold 44px sans-serif', '#ffd23e');
+  const subsLine = (nums) => (nums && nums.length > 0 ? `${nums.join('号、')}号上场` : '暂无换人');
+  text(ctx, `灯塔港：${subsLine(world.halfSubs.home)}   ·   星帆联：${subsLine(world.halfSubs.away)}`, CANVAS_WIDTH / 2, 372, '20px sans-serif', '#dbe7f3');
+  text(ctx, `射门 ${world.stats.shotsHome} - ${world.stats.shotsAway}   射正 ${world.stats.onTargetHome} - ${world.stats.onTargetAway}`, CANVAS_WIDTH / 2, 420, '20px sans-serif', '#dbe7f3');
+  const blink = 0.6 + 0.4 * Math.sin(world.animTime * 4);
+  ctx.globalAlpha = blink;
+  text(ctx, '按 Enter 开始下半场', CANVAS_WIDTH / 2, 520, 'bold 26px sans-serif', '#ffd23e');
+  ctx.globalAlpha = 1;
+}
+
 /** Full-time screen: the result, the scorer's line, and restart. */
 function drawFullTime(ctx, world) {
   ctx.fillStyle = 'rgba(6, 12, 22, 0.78)';
   ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-  text(ctx, '全 场 结 束', CANVAS_WIDTH / 2, 160, 'bold 72px "Noto Serif CJK SC", serif', '#ffffff');
-  text(ctx, 'FULL TIME', CANVAS_WIDTH / 2, 214, 'bold 20px sans-serif', '#9fb8d4');
+  text(ctx, '全 场 结 束', CANVAS_WIDTH / 2, 140, 'bold 72px "Noto Serif CJK SC", serif', '#ffffff');
+  text(ctx, 'FULL TIME', CANVAS_WIDTH / 2, 194, 'bold 20px sans-serif', '#9fb8d4');
   const [home, away] = TEAMS;
-  text(ctx, `${home.name}  ${world.score.home}  -  ${world.score.away}  ${away.name}`, CANVAS_WIDTH / 2, 300, 'bold 44px sans-serif', '#ffd23e');
+  text(ctx, `${home.name}  ${world.score.home}  -  ${world.score.away}  ${away.name}`, CANVAS_WIDTH / 2, 272, 'bold 44px sans-serif', '#ffd23e');
   let verdict;
   if (world.score.home > world.score.away) verdict = '灯塔港捧起灯塔杯！';
   else if (world.score.away > world.score.home) verdict = '星帆联客场夺冠！';
   else verdict = '平局——两队共享灯塔杯之夜！';
-  text(ctx, verdict, CANVAS_WIDTH / 2, 372, 'bold 30px sans-serif', '#ffffff');
-  text(ctx, `射门 ${world.stats.shotsHome} - ${world.stats.shotsAway}   传球 ${world.stats.passesHome} - ${world.stats.passesAway}`, CANVAS_WIDTH / 2, 432, '20px sans-serif', '#dbe7f3');
+  text(ctx, verdict, CANVAS_WIDTH / 2, 338, 'bold 30px sans-serif', '#ffffff');
+  const totalPoss = world.possession.home + world.possession.away;
+  const possHome = totalPoss > 0 ? Math.round((world.possession.home / totalPoss) * 100) : 50;
+  text(ctx, `射门 ${world.stats.shotsHome} - ${world.stats.shotsAway}   射正 ${world.stats.onTargetHome} - ${world.stats.onTargetAway}   扑救 ${world.stats.savesHome} - ${world.stats.savesAway}`, CANVAS_WIDTH / 2, 398, '20px sans-serif', '#dbe7f3');
+  text(ctx, `控球 ${possHome}% - ${100 - possHome}%   传球 ${world.stats.passesHome} - ${world.stats.passesAway}`, CANVAS_WIDTH / 2, 436, '20px sans-serif', '#dbe7f3');
+  if (world.motm) {
+    const teamName = world.motm.team === 'home' ? '灯塔港' : '星帆联';
+    text(ctx, `全场最佳：${teamName} ${world.motm.number}号（${world.motm.goals} 球，${world.motm.shots} 脚射门）`, CANVAS_WIDTH / 2, 482, 'bold 22px sans-serif', '#ffd23e');
+  }
   const blink = 0.6 + 0.4 * Math.sin(world.animTime * 4);
   ctx.globalAlpha = blink;
-  text(ctx, '按 R 再来一场', CANVAS_WIDTH / 2, 520, 'bold 26px sans-serif', '#ffd23e');
+  text(ctx, '按 R 再来一场', CANVAS_WIDTH / 2, 556, 'bold 26px sans-serif', '#ffd23e');
   ctx.globalAlpha = 1;
 }
 
